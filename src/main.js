@@ -21,7 +21,6 @@ import {
   getDoc,
   getDocs,
   setDoc,
-  updateDoc,
   deleteDoc,
   query,
   where,
@@ -270,7 +269,9 @@ function buildReceiptPlainText(bizName, branchName, branchPhone, v) {
   return lines.join('\n');
 }
 
-// Auth & Multi-Tenant SaaS Subscription
+// ============================================================================
+// Auth & Multi-Tenant SaaS Subscription (Instant Offline Fallback)
+// ============================================================================
 const SESSION_KEY = 'aquapos_session';
 const TENANTS_KEY = 'aquapos_tenants';
 
@@ -287,34 +288,41 @@ async function resolveProfile(user) {
     };
   }
 
+  const cached = localStorage.getItem(`aq_prof_${email}`);
+
   if (isFirebaseConfigured && db && navigator.onLine) {
     try {
-      const uRef = doc(db, 'users', email);
-      const uSnap = await getDoc(uRef);
-      if (uSnap.exists()) {
-        const uData = uSnap.data();
-        const tSnap = await getDoc(doc(db, 'tenants', uData.tenantId));
-        const tenant = tSnap.exists() ? tSnap.data() : null;
-        const prof = { ...uData, email, displayName: user.displayName || email, tenant };
-        localStorage.setItem(`aq_prof_${email}`, JSON.stringify(prof));
-        return prof;
-      }
-      const tid = `tenant_${email.replace(/[^a-z0-9]/g, '_')}`;
-      const exp = new Date();
-      exp.setDate(exp.getDate() + 30);
-      const newTenant = { tenantId: tid, businessName: `${user.displayName || 'အလှမွေးငါးဆိုင်'} POS`, ownerEmail: email, planStatus: 'active', expireDate: exp.toISOString().slice(0, 10) };
-      const newUser = { email, role: 'owner', tenantId: tid, assignedBranchId: 'all_shops' };
-      await setDoc(doc(db, 'tenants', tid), newTenant);
-      await setDoc(uRef, newUser);
-      const prof = { ...newUser, displayName: user.displayName || email, tenant: newTenant };
-      localStorage.setItem(`aq_prof_${email}`, JSON.stringify(prof));
-      return prof;
+      const fetchCloudProfile = Promise.race([
+        (async () => {
+          const uRef = doc(db, 'users', email);
+          const uSnap = await getDoc(uRef);
+          if (uSnap.exists()) {
+            const uData = uSnap.data();
+            const tSnap = await getDoc(doc(db, 'tenants', uData.tenantId));
+            const tenant = tSnap.exists() ? tSnap.data() : null;
+            const prof = { ...uData, email, displayName: user.displayName || email, tenant };
+            localStorage.setItem(`aq_prof_${email}`, JSON.stringify(prof));
+            return prof;
+          }
+          const tid = `tenant_${email.replace(/[^a-z0-9]/g, '_')}`;
+          const exp = new Date();
+          exp.setDate(exp.getDate() + 30);
+          const newTenant = { tenantId: tid, businessName: `${user.displayName || 'အလှမွေးငါးဆိုင်'} POS`, ownerEmail: email, planStatus: 'active', expireDate: exp.toISOString().slice(0, 10) };
+          const newUser = { email, role: 'owner', tenantId: tid, assignedBranchId: 'all_shops' };
+          await setDoc(doc(db, 'tenants', tid), newTenant);
+          await setDoc(uRef, newUser);
+          const prof = { ...newUser, displayName: user.displayName || email, tenant: newTenant };
+          localStorage.setItem(`aq_prof_${email}`, JSON.stringify(prof));
+          return prof;
+        })(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('profile_timeout')), 3500))
+      ]);
+      return await fetchCloudProfile;
     } catch (err) {
-      console.warn('Firestore profile fallback:', err);
+      console.warn('Firestore profile offline/timeout fallback:', err);
     }
   }
 
-  const cached = localStorage.getItem(`aq_prof_${email}`);
   if (cached) return JSON.parse(cached);
 
   const localTid = `tenant_${email.replace(/[^a-z0-9]/g, '_')}`;
@@ -331,7 +339,10 @@ async function resolveProfile(user) {
 async function fetchTenants() {
   if (isFirebaseConfigured && db && navigator.onLine) {
     try {
-      const snap = await getDocs(collection(db, 'tenants'));
+      const snap = await Promise.race([
+        getDocs(collection(db, 'tenants')),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3500))
+      ]);
       const list = snap.docs.map((d) => d.data());
       localStorage.setItem(TENANTS_KEY, JSON.stringify(list));
       return list;
@@ -340,7 +351,9 @@ async function fetchTenants() {
   return JSON.parse(localStorage.getItem(TENANTS_KEY) || '[]');
 }
 
-// Multi-Branch Store (Separate Firestore collections prefixed with aqua_ so it never mixes with Rice/Grocery POS)
+// ============================================================================
+// Multi-Branch Store with Non-Blocking 100% Offline Write & Sync Queue
+// ============================================================================
 class AquariumStore {
   constructor(profile, onUpdate) {
     this.profile = profile;
@@ -376,6 +389,7 @@ class AquariumStore {
     }
     this.seedDefaults();
     this.bindCloud();
+    if (navigator.onLine) this.flushOfflineQueue();
   }
 
   save() {
@@ -384,43 +398,99 @@ class AquariumStore {
     this.onUpdate();
   }
 
-  async updateOwnerPassword(newPass) {
+  enqueueSync(op) {
+    const qKey = `aq_sync_q_${this.tenantId}`;
+    const q = JSON.parse(localStorage.getItem(qKey) || '[]');
+    const filtered = q.filter((item) => !(item.col === op.col && item.id === op.id));
+    filtered.push({ ...op, ts: Date.now() });
+    localStorage.setItem(qKey, JSON.stringify(filtered));
+  }
+
+  dequeueSync(col, id) {
+    const qKey = `aq_sync_q_${this.tenantId}`;
+    const q = JSON.parse(localStorage.getItem(qKey) || '[]');
+    const filtered = q.filter((item) => !(item.col === col && item.id === id));
+    localStorage.setItem(qKey, JSON.stringify(filtered));
+  }
+
+  getPendingQueue() {
+    return JSON.parse(localStorage.getItem(`aq_sync_q_${this.tenantId}`) || '[]');
+  }
+
+  async flushOfflineQueue() {
+    if (!isFirebaseConfigured || !db || !navigator.onLine) return;
+    const pending = this.getPendingQueue();
+    if (pending.length === 0) return;
+    for (const op of pending) {
+      try {
+        const fsCol = op.col === 'tenants' ? 'tenants' : `aqua_${op.col}`;
+        if (op.type === 'put') {
+          await setDoc(doc(db, fsCol, op.id), op.payload, { merge: true });
+        } else if (op.type === 'remove') {
+          await deleteDoc(doc(db, fsCol, op.id));
+        }
+        this.dequeueSync(op.col, op.id);
+      } catch (e) {
+        console.warn('Sync pending retry:', op.col, op.id);
+      }
+    }
+    this.onUpdate();
+  }
+
+  updateOwnerPassword(newPass) {
     const cleanPass = String(newPass || '').trim();
     this.state.ownerPin = cleanPass;
     this.save();
     if (isFirebaseConfigured && db && this.tenantId !== 'founder_master') {
-      try {
-        await setDoc(doc(db, 'tenants', this.tenantId), { ownerPin: cleanPass }, { merge: true });
-      } catch (e) { console.warn(e); }
+      this.enqueueSync({ type: 'put', col: 'tenants', id: this.tenantId, payload: { ownerPin: cleanPass } });
+      if (navigator.onLine) {
+        setDoc(doc(db, 'tenants', this.tenantId), { ownerPin: cleanPass }, { merge: true })
+          .then(() => this.dequeueSync('tenants', this.tenantId))
+          .catch(() => {});
+      }
     }
   }
 
-  async put(col, id, data) {
+  // Non-blocking put(): updates local state & localStorage immediately in 0ms, syncs to Firebase in background!
+  put(col, id, data) {
     const payload = { ...data, id, tenantId: this.tenantId };
     const list = this.state[col] || [];
     const idx = list.findIndex((x) => x.id === id);
     if (idx >= 0) list[idx] = payload; else list.unshift(payload);
     this.state[col] = [...list];
     this.save();
+
     if (isFirebaseConfigured && db) {
-      try { await setDoc(doc(db, `aqua_${col}`, id), payload, { merge: true }); } catch (e) { console.warn(e); }
+      this.enqueueSync({ type: 'put', col, id, payload });
+      if (navigator.onLine) {
+        setDoc(doc(db, `aqua_${col}`, id), payload, { merge: true })
+          .then(() => this.dequeueSync(col, id))
+          .catch(() => {});
+      }
     }
   }
 
-  async remove(col, id) {
+  // Non-blocking remove(): deletes locally immediately in 0ms, syncs delete to Firebase in background!
+  remove(col, id) {
     this.state[col] = (this.state[col] || []).filter((x) => x.id !== id);
     this.save();
+
     if (isFirebaseConfigured && db) {
-      try { await deleteDoc(doc(db, `aqua_${col}`, id)); } catch (e) { console.warn(e); }
+      this.enqueueSync({ type: 'remove', col, id });
+      if (navigator.onLine) {
+        deleteDoc(doc(db, `aqua_${col}`, id))
+          .then(() => this.dequeueSync(col, id))
+          .catch(() => {});
+      }
     }
   }
 
-  async seedDefaults() {
+  seedDefaults() {
     const seedFlag = `aq_seeded_v1_${this.tenantId}`;
     if (this.state.branches.length === 0 && !localStorage.getItem(seedFlag)) {
       for (let i = 0; i < DEFAULT_BRANCHES.length; i++) {
         const b = DEFAULT_BRANCHES[i];
-        await this.put('branches', `${this.tenantId}_${b.id}`, {
+        this.put('branches', `${this.tenantId}_${b.id}`, {
           branchId: b.id, order: i + 1, name: b.name, address: b.address, phone: b.phone
         });
       }
@@ -430,7 +500,7 @@ class AquariumStore {
         for (let i = 0; i < FULL_AQUARIUM_PRESET.length; i++) {
           const item = FULL_AQUARIUM_PRESET[i];
           const qty = b.id === 'shop_1' ? item.qty : Math.max(4, Math.floor(item.qty * 0.5));
-          await this.put('inventory', `${this.tenantId}_${b.id}_aq_${i}`, { branchId: b.id, ...item, qty });
+          this.put('inventory', `${this.tenantId}_${b.id}_aq_${i}`, { branchId: b.id, ...item, qty });
         }
       }
     }
@@ -441,7 +511,7 @@ class AquariumStore {
     if (!isFirebaseConfigured || !db) return;
     if (this.tenantId !== 'founder_master') {
       this.unsubs.push(onSnapshot(doc(db, 'tenants', this.tenantId), (snap) => {
-        if (snap.exists() && snap.data().ownerPin) {
+        if (snap.exists() && snap.data().ownerPin && !this.getPendingQueue().some((p) => p.col === 'tenants')) {
           this.state.ownerPin = snap.data().ownerPin;
           this.save();
         }
@@ -450,6 +520,7 @@ class AquariumStore {
     ['branches', 'inventory', 'sales', 'purchases', 'expenses', 'transfers', 'receivables', 'losses'].forEach((col) => {
       const q = query(collection(db, `aqua_${col}`), where('tenantId', '==', this.tenantId));
       this.unsubs.push(onSnapshot(q, (snap) => {
+        if (this.getPendingQueue().some((p) => p.col === col)) return;
         if (!snap.empty || localStorage.getItem(`aq_seeded_v1_${this.tenantId}`)) {
           const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
           if (col === 'branches') docs.sort((a, b) => (a.order || 99) - (b.order || 99));
@@ -504,7 +575,9 @@ class AquariumStore {
   }
 }
 
-// Multi-Sheet Excel Export
+// ============================================================================
+// Multi-Sheet Excel Export (.xlsx)
+// ============================================================================
 async function exportExcel(store, start, end) {
   const wb = XLSX.utils.book_new();
   const branches = store.getBranches();
@@ -546,7 +619,9 @@ async function exportExcel(store, start, end) {
   }
 }
 
+// ============================================================================
 // UI Controller & Modals
+// ============================================================================
 const root = document.getElementById('app');
 let profile = null, store = null, tab = 'pos', previewPOS = false, tenants = [], qProd = '', selectedCat = 'ALL', rStart = monthStartISO(), rEnd = todayISO(), loginErrMsg = '', uiRoleMode = 'owner';
 let deviceLayoutMode = window.innerWidth >= 820 ? 'tablet' : 'phone';
@@ -556,6 +631,19 @@ function applyDeviceLayoutMode() {
   document.body.classList.add(deviceLayoutMode === 'tablet' ? 'tablet-mode' : 'phone-mode');
 }
 applyDeviceLayoutMode();
+
+window.addEventListener('online', () => {
+  if (store) {
+    store.flushOfflineQueue();
+    toast('🟢 Internet ပြန်ချိတ်ဆက်ပြီး စာရင်းများ Sync ဝင်နေပါသည်');
+  }
+  render();
+});
+
+window.addEventListener('offline', () => {
+  toast('🟡 Offline Mode — Internet မရှိဘဲ ဆက်လက်ရောင်းချနိုင်ပါသည်');
+  render();
+});
 
 function toast(msg) {
   const old = document.querySelector('.toast');
@@ -590,22 +678,22 @@ function openChangePasswordModal() {
   `;
   document.body.appendChild(modal);
   document.getElementById('cp-cancel').onclick = () => modal.remove();
-  document.getElementById('cp-save').onclick = async () => {
+  document.getElementById('cp-save').onclick = () => {
     const oldVal = document.getElementById('cp-old').value.trim();
     const newVal = document.getElementById('cp-new').value.trim();
     const confVal = document.getElementById('cp-confirm').value.trim();
     if (oldVal !== String(store.state.ownerPin || '1234')) return toast('❌ လက်ရှိ စကားဝှက် မှားယွင်းနေပါသည်');
     if (newVal.length < 4) return toast('စကားဝှက်အသစ် အနည်းဆုံး ၄ လုံး ထည့်ပါ');
     if (newVal !== confVal) return toast('စကားဝှက်အသစ် နှစ်ခု မတူညီပါ');
-    await store.updateOwnerPassword(newVal);
+    store.updateOwnerPassword(newVal);
     modal.remove();
     toast(`✅ Owner စကားဝှက်အသစ် (${newVal}) သို့ ပြောင်းလဲပြီးပါပြီ`);
   };
-  document.getElementById('cp-reset-owner').onclick = async () => {
+  document.getElementById('cp-reset-owner').onclick = () => {
     const newVal = document.getElementById('cp-new').value.trim();
     if (newVal.length < 4) return toast('အပေါ်ရှိ "စကားဝှက် အသစ်" အကွက်တွင် အနည်းဆုံး ၄ လုံး အရင်ရိုက်ပါ');
     if (!confirm(`Owner Account (${profile.email}) ဖြင့် စကားဝှက်ကို "${newVal}" သို့ ပြောင်းမည်လား?`)) return;
-    await store.updateOwnerPassword(newVal);
+    store.updateOwnerPassword(newVal);
     modal.remove();
     toast(`✅ Owner စကားဝှက်ကို "${newVal}" သို့ ပြောင်းလဲပြီးပါပြီ`);
   };
@@ -631,10 +719,10 @@ function requireOwnerPassword(actionTitle, onSuccess) {
   const inp = document.getElementById('pin-verify-inp');
   inp.focus();
   document.getElementById('pin-cancel').onclick = () => modal.remove();
-  document.getElementById('pin-ok').onclick = async () => {
+  document.getElementById('pin-ok').onclick = () => {
     if (inp.value.trim() === String(store.state.ownerPin || '1234')) {
       modal.remove();
-      await onSuccess();
+      onSuccess();
     } else {
       toast('❌ Owner Password မှားယွင်းနေပါသည်');
       inp.value = '';
@@ -677,7 +765,6 @@ function openTankCalculatorModal() {
     const rate = Number(document.getElementById('tc-rate').value || 0);
     const liters = Math.round((l * w * h) * 0.016387);
     const gallons = (liters / 3.785).toFixed(1);
-    // Open-top 5-panel glass area in Sq.ft: (L*W + 2*L*H + 2*W*H) / 144
     const sqft = (((l * w) + (2 * l * h) + (2 * w * h)) / 144).toFixed(2);
     const glassPrice = Math.round((Number(sqft) * rate) / 500) * 500;
     const recPump = liters <= 40 ? '8W - 12W' : liters <= 100 ? '15W - 25W' : '30W - 45W';
@@ -746,7 +833,7 @@ function openPackSplitModal(invItem) {
   `;
   document.body.appendChild(modal);
   document.getElementById('sp-cancel').onclick = () => modal.remove();
-  document.getElementById('sp-confirm').onclick = async () => {
+  document.getElementById('sp-confirm').onclick = () => {
     const splitQty = Number(document.getElementById('sp-bags').value || 0);
     const mult = Number(document.getElementById('sp-mult').value || 0);
     if (splitQty <= 0 || splitQty > Number(invItem.qty) || mult < 2) return toast('အရေအတွက် မှန်ကန်စွာ ထည့်ပါ');
@@ -756,12 +843,12 @@ function openPackSplitModal(invItem) {
     const defaultSell = customSell > 0 ? customSell : Math.round((Number(invItem.sellPrice || 0) / mult) / 50) * 50;
     const addedUnits = splitQty * mult;
 
-    await store.put('inventory', invItem.id, { ...invItem, qty: Number(invItem.qty) - splitQty });
+    store.put('inventory', invItem.id, { ...invItem, qty: Number(invItem.qty) - splitQty });
     const existingSmall = store.state.inventory.find((x) => x.branchId === invItem.branchId && x.itemName === invItem.itemName && x.brandName === invItem.brandName && x.unit === targetUnit);
     if (existingSmall) {
-      await store.put('inventory', existingSmall.id, { ...existingSmall, qty: Number(existingSmall.qty || 0) + addedUnits, costPrice: unitCost, sellPrice: customSell > 0 ? customSell : existingSmall.sellPrice });
+      store.put('inventory', existingSmall.id, { ...existingSmall, qty: Number(existingSmall.qty || 0) + addedUnits, costPrice: unitCost, sellPrice: customSell > 0 ? customSell : existingSmall.sellPrice });
     } else {
-      await store.put('inventory', uid('prod'), { branchId: invItem.branchId, category: invItem.category || 'အလှမွေးငါးစာမျိုးစုံ', itemName: invItem.itemName, brandName: invItem.brandName, unit: targetUnit, costPrice: unitCost, sellPrice: defaultSell, qty: addedUnits });
+      store.put('inventory', uid('prod'), { branchId: invItem.branchId, category: invItem.category || 'အလှမွေးငါးစာမျိုးစုံ', itemName: invItem.itemName, brandName: invItem.brandName, unit: targetUnit, costPrice: unitCost, sellPrice: defaultSell, qty: addedUnits });
     }
     modal.remove();
     toast(`${splitQty} ယူနစ်ကို လက်လီ ${addedUnits} ခု သို့ ခွဲပြီးပါပြီ`);
@@ -929,32 +1016,34 @@ function render() {
       </div>`;
     document.getElementById('go-pos').onclick = () => { previewPOS = true; render(); };
     document.getElementById('out-btn').onclick = async () => { localStorage.removeItem(SESSION_KEY); if (auth) await signOut(auth); profile = null; render(); };
-    document.getElementById('t-add').onclick = async () => {
+    document.getElementById('t-add').onclick = () => {
       const b = document.getElementById('t-biz').value.trim(), m = document.getElementById('t-mail').value.trim().toLowerCase(), d = Number(document.getElementById('t-days').value);
       if (!b || !m) return toast('ဆိုင်အမည်နှင့် Gmail ဖြည့်ပါ');
       const tid = `tenant_${m.replace(/[^a-z0-9]/g, '_')}`;
       const exp = new Date(); exp.setDate(exp.getDate() + d);
       const tObj = { tenantId: tid, businessName: b, ownerEmail: m, planStatus: 'active', expireDate: exp.toISOString().slice(0, 10) };
-      if (isFirebaseConfigured && db && navigator.onLine) {
-        await setDoc(doc(db, 'tenants', tid), tObj);
-        await setDoc(doc(db, 'users', m), { email: m, role: 'owner', tenantId: tid, assignedBranchId: 'all_shops' });
-      }
       tenants = [tObj, ...tenants.filter((x) => x.tenantId !== tid)];
       localStorage.setItem(TENANTS_KEY, JSON.stringify(tenants));
+      if (isFirebaseConfigured && db && navigator.onLine) {
+        setDoc(doc(db, 'tenants', tid), tObj).catch(() => {});
+        setDoc(doc(db, 'users', m), { email: m, role: 'owner', tenantId: tid, assignedBranchId: 'all_shops' }).catch(() => {});
+      }
       toast('ဆိုင်ပိုင်ရှင်အကောင့် ဖွင့်ပြီးပါပြီ'); render();
     };
-    root.querySelectorAll('[data-tog]').forEach((btn) => btn.onclick = async () => {
+    root.querySelectorAll('[data-tog]').forEach((btn) => btn.onclick = () => {
       const next = btn.dataset.st === 'active' ? 'expired' : 'active';
-      if (isFirebaseConfigured && db && navigator.onLine) await updateDoc(doc(db, 'tenants', btn.dataset.tog), { planStatus: next });
       tenants = tenants.map((t) => t.tenantId === btn.dataset.tog ? { ...t, planStatus: next } : t);
-      localStorage.setItem(TENANTS_KEY, JSON.stringify(tenants)); render();
+      localStorage.setItem(TENANTS_KEY, JSON.stringify(tenants));
+      if (isFirebaseConfigured && db && navigator.onLine) setDoc(doc(db, 'tenants', btn.dataset.tog), { planStatus: next }, { merge: true }).catch(() => {});
+      render();
     });
-    root.querySelectorAll('[data-ext]').forEach((btn) => btn.onclick = async () => {
+    root.querySelectorAll('[data-ext]').forEach((btn) => btn.onclick = () => {
       const dt = new Date(btn.dataset.ex || todayISO()); dt.setDate(dt.getDate() + 30);
       const ne = dt.toISOString().slice(0, 10);
-      if (isFirebaseConfigured && db && navigator.onLine) await updateDoc(doc(db, 'tenants', btn.dataset.ext), { planStatus: 'active', expireDate: ne });
       tenants = tenants.map((t) => t.tenantId === btn.dataset.ext ? { ...t, planStatus: 'active', expireDate: ne } : t);
-      localStorage.setItem(TENANTS_KEY, JSON.stringify(tenants)); render();
+      localStorage.setItem(TENANTS_KEY, JSON.stringify(tenants));
+      if (isFirebaseConfigured && db && navigator.onLine) setDoc(doc(db, 'tenants', btn.dataset.ext), { planStatus: 'active', expireDate: ne }, { merge: true }).catch(() => {});
+      render();
     });
     return;
   }
@@ -973,12 +1062,13 @@ function render() {
   const activeB = store.activeBranch;
   const sum = store.getSummary(rStart, rEnd);
   const kpi = sum[activeB] || { sales: 0, netProfit: 0, stockQty: 0, receivables: 0 };
+  const pendingCount = store.getPendingQueue().length;
 
   root.innerHTML = `
     <div class="topbar">
       <div class="topbar-title">
         <h2>🐠 Simple Aquarium POS</h2>
-        <span class="sync-pill ${navigator.onLine ? '' : 'offline'}">${navigator.onLine ? '● Sync' : '● Offline'}</span>
+        <span class="sync-pill ${navigator.onLine ? '' : 'offline'}">${navigator.onLine ? (pendingCount > 0 ? `● Syncing (${pendingCount})` : '● Sync') : `● Offline${pendingCount > 0 ? ` (${pendingCount})` : ''}`}</span>
       </div>
       <div class="topbar-actions">
         <button id="btn-device-mode" class="btn btn-sm btn-outline">
@@ -1068,7 +1158,7 @@ function render() {
 }
 
 // ============================================================================
-// Tab 1: POS Counter Billing (Zero Keyboard Bug + Tank Calc + Phone/Tablet Mod)
+// Tab 1: POS Counter Billing (100% Instant Offline Sale + Tank Calc + Zero Keyboard Bug)
 // ============================================================================
 function renderPOS(el) {
   if (store.activeBranch === 'all_shops') {
@@ -1267,7 +1357,9 @@ function renderPOS(el) {
         toast('အရောင်းစာရင်း ခဏဆိုင်းထားလိုက်ပါပြီ');
       };
     }
-    document.getElementById('p-save').onclick = async () => {
+
+    // Instant 0ms Offline-Safe Sale Confirmation & Receipt Popup
+    document.getElementById('p-save').onclick = () => {
       if (store.state.cart.length === 0) return toast('ငါး သို့မဟုတ် ပစ္စည်း ရွေးပါ');
       const pay = document.getElementById('p-pay').value;
       const disc = Number(document.getElementById('p-disc').value || 0);
@@ -1276,21 +1368,22 @@ function renderPOS(el) {
       const note = document.getElementById('p-note').value.trim();
       const grandTotal = Math.max(0, subTotal - disc);
       const cost = store.state.cart.reduce((s, c) => s + c.costPrice * c.qty, 0);
+      const soldItems = [...store.state.cart];
 
-      for (const c of store.state.cart) {
+      for (const c of soldItems) {
         const inv = store.state.inventory.find((i) => i.id === c.invId);
-        if (inv) await store.put('inventory', inv.id, { ...inv, qty: Math.max(0, Number(inv.qty) - c.qty) });
+        if (inv) store.put('inventory', inv.id, { ...inv, qty: Math.max(0, Number(inv.qty) - c.qty) });
       }
       const brIdx = store.getBranches().findIndex((b) => b.branchId === store.activeBranch) + 1;
       const vNo = voucherNoFor(brIdx || 1);
       const saleObj = {
         branchId: store.activeBranch, voucherNo: vNo, date: todayISO(), time: new Date().toTimeString().slice(0, 5),
-        items: [...store.state.cart], subTotal, discount: disc, totalAmount: grandTotal, receivedAmount: recv,
+        items: soldItems, subTotal, discount: disc, totalAmount: grandTotal, receivedAmount: recv,
         totalCost: cost, profit: grandTotal - cost, paymentMethod: pay, customerName: cust, note
       };
-      await store.put('sales', uid('sale'), saleObj);
+      store.put('sales', uid('sale'), saleObj);
       if (pay === 'Credit') {
-        await store.put('receivables', uid('recv'), { branchId: store.activeBranch, voucherNo: vNo, date: todayISO(), customerName: cust, totalCredit: grandTotal, balance: grandTotal });
+        store.put('receivables', uid('recv'), { branchId: store.activeBranch, voucherNo: vNo, date: todayISO(), customerName: cust, totalCredit: grandTotal, balance: grandTotal });
       }
       store.state.cart = [];
       store.save();
@@ -1300,7 +1393,6 @@ function renderPOS(el) {
 
   document.getElementById('btn-open-tank-calc').onclick = openTankCalculatorModal;
 
-  // Search input updates ONLY the product grid so the keyboard NEVER disappears!
   document.getElementById('q-prod').addEventListener('input', (e) => {
     qProd = e.target.value;
     updateProductGridOnly();
@@ -1330,12 +1422,12 @@ function renderPOS(el) {
   el.querySelectorAll('[data-del-sale]').forEach((btn) => btn.onclick = () => {
     const s = store.state.sales.find((x) => x.id === btn.dataset.delSale);
     if (!s) return;
-    requireOwnerPassword(`ဘောင်ချာ (${s.voucherNo}) ဖျက်သိမ်းခြင်း`, async () => {
+    requireOwnerPassword(`ဘောင်ချာ (${s.voucherNo}) ဖျက်သိမ်းခြင်း`, () => {
       for (const it of (s.items || [])) {
         const inv = store.state.inventory.find((x) => x.id === it.invId);
-        if (inv) await store.put('inventory', inv.id, { ...inv, qty: Number(inv.qty || 0) + Number(it.qty || 0) });
+        if (inv) store.put('inventory', inv.id, { ...inv, qty: Number(inv.qty || 0) + Number(it.qty || 0) });
       }
-      await store.remove('sales', s.id);
+      store.remove('sales', s.id);
       toast('ဘောင်ချာ ဖျက်ပြီး လက်ကျန်ပြန်ပေါင်းပေးပြီးပါပြီ');
     });
   });
@@ -1434,14 +1526,14 @@ function renderInv(el) {
     </div>
   `;
 
-  document.getElementById('btn-bulk-preset').onclick = async () => {
+  document.getElementById('btn-bulk-preset').onclick = () => {
     for (let i = 0; i < FULL_AQUARIUM_PRESET.length; i++) {
-      await store.put('inventory', `${store.tenantId}_${bId}_aqpreset_${i}`, { branchId: bId, ...FULL_AQUARIUM_PRESET[i] });
+      store.put('inventory', `${store.tenantId}_${bId}_aqpreset_${i}`, { branchId: bId, ...FULL_AQUARIUM_PRESET[i] });
     }
     toast('မြန်မာ့အလှမွေးငါး၊ ငါးကန်၊ မှန်နှင့် ငါးစာအစုံ (၄၅ မျိုး) ထည့်သွင်းပြီးပါပြီ');
   };
 
-  document.getElementById('i-add').onclick = async () => {
+  document.getElementById('i-add').onclick = () => {
     const cat = document.getElementById('i-cat').value;
     const rn = document.getElementById('i-name').value.trim();
     const bn = document.getElementById('i-brand').value.trim() || 'ရိုးရိုးတံဆိပ်';
@@ -1455,12 +1547,12 @@ function renderInv(el) {
 
     const existing = store.state.inventory.find((x) => x.branchId === bId && x.itemName === rn && x.brandName === bn && x.unit === unit);
     if (existing) {
-      await store.put('inventory', existing.id, { ...existing, category: cat, costPrice: cost || existing.costPrice, sellPrice: sell || existing.sellPrice, qty: Number(existing.qty || 0) + qty });
+      store.put('inventory', existing.id, { ...existing, category: cat, costPrice: cost || existing.costPrice, sellPrice: sell || existing.sellPrice, qty: Number(existing.qty || 0) + qty });
     } else {
-      await store.put('inventory', uid('prod'), { branchId: bId, category: cat, itemName: rn, brandName: bn, unit, costPrice: cost, sellPrice: sell, qty });
+      store.put('inventory', uid('prod'), { branchId: bId, category: cat, itemName: rn, brandName: bn, unit, costPrice: cost, sellPrice: sell, qty });
     }
     if (qty > 0) {
-      await store.put('purchases', uid('pur'), { branchId: bId, date: todayISO(), itemName: rn, brandName: bn, unit, qty, costPrice: cost, totalCost: qty * cost });
+      store.put('purchases', uid('pur'), { branchId: bId, date: todayISO(), itemName: rn, brandName: bn, unit, qty, costPrice: cost, totalCost: qty * cost });
     }
     toast('ငါး/ပစ္စည်းနှင့် အဝင်စာရင်း သိမ်းပြီးပါပြီ');
   };
@@ -1488,16 +1580,16 @@ function renderInv(el) {
   el.querySelectorAll('[data-del-inv]').forEach((btn) => btn.onclick = () => {
     const it = store.state.inventory.find((x) => x.id === btn.dataset.delInv);
     if (!it) return;
-    requireOwnerPassword(`(${it.itemName}) ဖျက်သိမ်းခြင်း`, async () => {
-      await store.remove('inventory', it.id);
+    requireOwnerPassword(`(${it.itemName}) ဖျက်သိမ်းခြင်း`, () => {
+      store.remove('inventory', it.id);
       toast('ဖျက်ပြီးပါပြီ');
     });
   });
 
   if (document.getElementById('i-clear-all')) {
     document.getElementById('i-clear-all').onclick = () => {
-      requireOwnerPassword('လက်ကျန်စာရင်းအားလုံး ဖျက်သိမ်းခြင်း', async () => {
-        for (const item of [...list]) await store.remove('inventory', item.id);
+      requireOwnerPassword('လက်ကျန်စာရင်းအားလုံး ဖျက်သိမ်းခြင်း', () => {
+        for (const item of [...list]) store.remove('inventory', item.id);
         toast('စာရင်းအားလုံး ဖျက်ပြီးပါပြီ');
       });
     };
@@ -1506,14 +1598,14 @@ function renderInv(el) {
   el.querySelectorAll('[data-edit-pur]').forEach((btn) => btn.onclick = () => {
     const p = store.state.purchases.find((x) => x.id === btn.dataset.editPur);
     if (!p) return;
-    requireOwnerPassword(`အဝင်စာရင်း (${p.itemName}) ပြင်ဆင်ခြင်း`, async () => {
+    requireOwnerPassword(`အဝင်စာရင်း (${p.itemName}) ပြင်ဆင်ခြင်း`, () => {
       const val = prompt(`အဝင်အရေအတွက် အသစ် (${p.itemName}):`, p.qty);
       if (val === null) return;
       const newQty = Number(val);
       const diff = newQty - Number(p.qty || 0);
       const inv = store.state.inventory.find((x) => x.branchId === p.branchId && x.itemName === p.itemName && x.brandName === p.brandName && x.unit === p.unit);
-      if (inv) await store.put('inventory', inv.id, { ...inv, qty: Math.max(0, Number(inv.qty || 0) + diff) });
-      await store.put('purchases', p.id, { ...p, qty: newQty, totalCost: newQty * Number(p.costPrice || 0) });
+      if (inv) store.put('inventory', inv.id, { ...inv, qty: Math.max(0, Number(inv.qty || 0) + diff) });
+      store.put('purchases', p.id, { ...p, qty: newQty, totalCost: newQty * Number(p.costPrice || 0) });
       toast('အဝင်စာရင်း ပြင်ဆင်ပြီးပါပြီ');
     });
   });
@@ -1521,10 +1613,10 @@ function renderInv(el) {
   el.querySelectorAll('[data-del-pur]').forEach((btn) => btn.onclick = () => {
     const p = store.state.purchases.find((x) => x.id === btn.dataset.delPur);
     if (!p) return;
-    requireOwnerPassword(`အဝင်စာရင်း (${p.itemName}) ဖျက်သိမ်းခြင်း`, async () => {
+    requireOwnerPassword(`အဝင်စာရင်း (${p.itemName}) ဖျက်သိမ်းခြင်း`, () => {
       const inv = store.state.inventory.find((x) => x.branchId === p.branchId && x.itemName === p.itemName && x.brandName === p.brandName && x.unit === p.unit);
-      if (inv) await store.put('inventory', inv.id, { ...inv, qty: Math.max(0, Number(inv.qty || 0) - Number(p.qty || 0)) });
-      await store.remove('purchases', p.id);
+      if (inv) store.put('inventory', inv.id, { ...inv, qty: Math.max(0, Number(inv.qty || 0) - Number(p.qty || 0)) });
+      store.remove('purchases', p.id);
       toast('အဝင်စာရင်း ဖျက်ပြီး လက်ကျန်နုတ်ပြီးပါပြီ');
     });
   });
@@ -1581,9 +1673,9 @@ function renderLoss(el) {
     const reason = document.getElementById('ls-reason').value;
     if (!inv || qty <= 0 || qty > Number(inv.qty)) return toast('အရေအတွက် မှန်ကန်စွာ ထည့်ပါ');
 
-    requireOwnerPassword(`ငါးသေ/မှန်ကွဲ (${inv.itemName} - ${qty}) စာရင်းသွင်းခြင်း`, async () => {
-      await store.put('inventory', inv.id, { ...inv, qty: Number(inv.qty) - qty });
-      await store.put('losses', uid('loss'), {
+    requireOwnerPassword(`ငါးသေ/မှန်ကွဲ (${inv.itemName} - ${qty}) စာရင်းသွင်းခြင်း`, () => {
+      store.put('inventory', inv.id, { ...inv, qty: Number(inv.qty) - qty });
+      store.put('losses', uid('loss'), {
         branchId: inv.branchId, invId: inv.id, date: todayISO(), itemName: inv.itemName,
         brandName: inv.brandName, reason, qty, totalLoss: qty * Number(inv.costPrice || 0)
       });
@@ -1594,10 +1686,10 @@ function renderLoss(el) {
   el.querySelectorAll('[data-del-loss]').forEach((btn) => btn.onclick = () => {
     const l = store.state.losses.find((x) => x.id === btn.dataset.delLoss);
     if (!l) return;
-    requireOwnerPassword('ငါးသေ/မှန်ကွဲ မှတ်တမ်း ဖျက်သိမ်းခြင်း', async () => {
+    requireOwnerPassword('ငါးသေ/မှန်ကွဲ မှတ်တမ်း ဖျက်သိမ်းခြင်း', () => {
       const inv = store.state.inventory.find((x) => x.id === l.invId);
-      if (inv) await store.put('inventory', inv.id, { ...inv, qty: Number(inv.qty || 0) + Number(l.qty || 0) });
-      await store.remove('losses', l.id);
+      if (inv) store.put('inventory', inv.id, { ...inv, qty: Number(inv.qty || 0) + Number(l.qty || 0) });
+      store.remove('losses', l.id);
       toast('မှတ်တမ်းဖျက်ပြီး လက်ကျန်ပြန်ပေါင်းပေးပြီးပါပြီ');
     });
   });
@@ -1631,21 +1723,21 @@ function renderTrf(el) {
         </tbody>
       </table></div>
     </div>`;
-  document.getElementById('tf-go').onclick = async () => {
+  document.getElementById('tf-go').onclick = () => {
     const f = document.getElementById('tf-from').value, t = document.getElementById('tf-to').value, k = document.getElementById('tf-prod').value, q = Number(document.getElementById('tf-qty').value || 0);
     if (f === t || q <= 0) return toast('ဆိုင်ခွဲနှင့် အရေအတွက် မှန်ကန်စွာရွေးပါ');
     const src = store.state.inventory.find((i) => i.branchId === f && `${i.itemName}|${i.brandName}|${i.unit}` === k);
     if (!src || Number(src.qty) < q) return toast('ပေးပို့မည့်ဆိုင်တွင် လက်ကျန်မလောက်ပါ');
-    await store.put('inventory', src.id, { ...src, qty: Number(src.qty) - q });
+    store.put('inventory', src.id, { ...src, qty: Number(src.qty) - q });
     const dst = store.state.inventory.find((i) => i.branchId === t && `${i.itemName}|${i.brandName}|${i.unit}` === k);
-    if (dst) await store.put('inventory', dst.id, { ...dst, qty: Number(dst.qty) + q });
-    else await store.put('inventory', uid('prod'), { branchId: t, category: src.category || 'အလှမွေးငါးမျိုးစုံ', itemName: src.itemName, brandName: src.brandName, unit: src.unit, costPrice: src.costPrice, sellPrice: src.sellPrice, qty: q });
-    await store.put('transfers', uid('trf'), { fromBranchId: f, toBranchId: t, itemName: src.itemName, brandName: src.brandName, unit: src.unit, qty: q, date: todayISO() });
+    if (dst) store.put('inventory', dst.id, { ...dst, qty: Number(dst.qty) + q });
+    else store.put('inventory', uid('prod'), { branchId: t, category: src.category || 'အလှမွေးငါးမျိုးစုံ', itemName: src.itemName, brandName: src.brandName, unit: src.unit, costPrice: src.costPrice, sellPrice: src.sellPrice, qty: q });
+    store.put('transfers', uid('trf'), { fromBranchId: f, toBranchId: t, itemName: src.itemName, brandName: src.brandName, unit: src.unit, qty: q, date: todayISO() });
     toast('ဆိုင်ခွဲ Stock လွှဲပြောင်းပြီးပါပြီ');
   };
   el.querySelectorAll('[data-del-trf]').forEach((btn) => btn.onclick = () => {
-    requireOwnerPassword('လွှဲပြောင်းမှုမှတ်တမ်း ဖျက်သိမ်းခြင်း', async () => {
-      await store.remove('transfers', btn.dataset.delTrf);
+    requireOwnerPassword('လွှဲပြောင်းမှုမှတ်တမ်း ဖျက်သိမ်းခြင်း', () => {
+      store.remove('transfers', btn.dataset.delTrf);
       toast('မှတ်တမ်း ဖျက်ပြီးပါပြီ');
     });
   });
@@ -1693,34 +1785,34 @@ function renderFin(el) {
         </table></div>
       </div>
     </div>`;
-  document.getElementById('e-add').onclick = async () => {
+  document.getElementById('e-add').onclick = () => {
     const a = Number(document.getElementById('e-amt').value || 0); if (a <= 0) return toast('ပမာဏ ထည့်ပါ');
-    await store.put('expenses', uid('exp'), { branchId: bId, date: todayISO(), category: document.getElementById('e-cat').value, amount: a });
+    store.put('expenses', uid('exp'), { branchId: bId, date: todayISO(), category: document.getElementById('e-cat').value, amount: a });
     toast('အသုံးစရိတ် သိမ်းပြီးပါပြီ');
   };
   el.querySelectorAll('[data-edit-exp]').forEach((btn) => btn.onclick = () => {
     const ex = store.state.expenses.find((x) => x.id === btn.dataset.editExp);
     if (!ex) return;
-    requireOwnerPassword('အသုံးစရိတ် ပြင်ဆင်ခြင်း', async () => {
+    requireOwnerPassword('အသုံးစရိတ် ပြင်ဆင်ခြင်း', () => {
       const val = prompt('ပမာဏ အသစ် (Ks):', ex.amount);
-      if (val !== null) { await store.put('expenses', ex.id, { ...ex, amount: Number(val) }); toast('ပြင်ဆင်ပြီးပါပြီ'); }
+      if (val !== null) { store.put('expenses', ex.id, { ...ex, amount: Number(val) }); toast('ပြင်ဆင်ပြီးပါပြီ'); }
     });
   });
   el.querySelectorAll('[data-del-exp]').forEach((btn) => btn.onclick = () => {
-    requireOwnerPassword('အသုံးစရိတ် ဖျက်သိမ်းခြင်း', async () => {
-      await store.remove('expenses', btn.dataset.delExp);
+    requireOwnerPassword('အသုံးစရိတ် ဖျက်သိမ်းခြင်း', () => {
+      store.remove('expenses', btn.dataset.delExp);
       toast('ဖျက်ပြီးပါပြီ');
     });
   });
-  el.querySelectorAll('[data-part-pay]').forEach((b) => b.onclick = async () => {
+  el.querySelectorAll('[data-part-pay]').forEach((b) => b.onclick = () => {
     const r = store.state.receivables.find((x) => x.id === b.dataset.partPay);
     if (!r) return;
     const payVal = Number(prompt(`ယခုဆပ်မည့် ငွေပမာဏ (${r.balance} Ks):`, r.balance) || 0);
-    if (payVal > 0) { await store.put('receivables', r.id, { ...r, balance: Math.max(0, Number(r.balance) - payVal) }); toast('လက်ခံသိမ်းဆည်းပြီးပါပြီ'); }
+    if (payVal > 0) { store.put('receivables', r.id, { ...r, balance: Math.max(0, Number(r.balance) - payVal) }); toast('လက်ခံသိမ်းဆည်းပြီးပါပြီ'); }
   });
-  el.querySelectorAll('[data-pay]').forEach((b) => b.onclick = async () => {
+  el.querySelectorAll('[data-pay]').forEach((b) => b.onclick = () => {
     const r = store.state.receivables.find((x) => x.id === b.dataset.pay);
-    if (r) { await store.put('receivables', r.id, { ...r, balance: 0 }); toast('အကြွေးအပြေဆပ်ပြီးပါပြီ'); }
+    if (r) { store.put('receivables', r.id, { ...r, balance: 0 }); toast('အကြွေးအပြေဆပ်ပြီးပါပြီ'); }
   });
 }
 
@@ -1788,11 +1880,11 @@ function renderSettings(el) {
 
   document.getElementById('btn-open-pw-modal').onclick = openChangePasswordModal;
 
-  document.getElementById('btn-add-branch').onclick = async () => {
+  document.getElementById('btn-add-branch').onclick = () => {
     const name = document.getElementById('new-br-name').value.trim();
     if (!name) return toast('ဆိုင်အမည် ထည့်ပါ');
     const bId = `shop_${Date.now().toString().slice(-5)}`;
-    await store.put('branches', `${store.tenantId}_${bId}`, { branchId: bId, order: branches.length + 1, name, address: document.getElementById('new-br-addr').value.trim(), phone: '' });
+    store.put('branches', `${store.tenantId}_${bId}`, { branchId: bId, order: branches.length + 1, name, address: document.getElementById('new-br-addr').value.trim(), phone: '' });
     toast(`"${name}" ဆိုင်ခွဲအသစ် ထည့်သွင်းပြီးပါပြီ`);
   };
 
@@ -1809,8 +1901,8 @@ function renderSettings(el) {
   el.querySelectorAll('[data-del-br]').forEach((btn) => btn.onclick = () => {
     const b = branches.find((x) => x.branchId === btn.dataset.delBr);
     if (!b) return;
-    requireOwnerPassword(`"${b.name}" ဆိုင်ခွဲ ဖျက်သိမ်းခြင်း`, async () => {
-      await store.remove('branches', b.id || `${store.tenantId}_${b.branchId}`);
+    requireOwnerPassword(`"${b.name}" ဆိုင်ခွဲ ဖျက်သိမ်းခြင်း`, () => {
+      store.remove('branches', b.id || `${store.tenantId}_${b.branchId}`);
       toast(`"${b.name}" ကို ဖျက်ပြီးပါပြီ`);
     });
   });
