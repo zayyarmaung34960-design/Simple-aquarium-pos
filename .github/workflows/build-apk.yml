@@ -1,0 +1,202 @@
+name: Build Simple Aquarium POS APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Accept Preinstalled Android SDK Licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Cache Permanent Android Signing Keystore
+        uses: actions/cache@v4
+        with:
+          path: release-key.jks
+          key: simplepos-permanent-keystore-v1
+
+      - name: Create Config Files
+        env:
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          SECRET_WEB_CLIENT_ID: ${{ secrets.VITE_GOOGLE_WEB_CLIENT_ID }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            let clientId = (process.env.SECRET_WEB_CLIENT_ID || "").trim();
+            if (fs.existsSync("google-services.json")) {
+              try {
+                const gs = JSON.parse(fs.readFileSync("google-services.json", "utf8"));
+                const clients = (gs.client || []).flatMap(c => c.oauth_client || []);
+                const web = clients.find(o => o.client_type === 3);
+                if (web && web.client_id) clientId = web.client_id.trim();
+              } catch (e) {}
+            }
+            if (!clientId) clientId = "1234567890-placeholder.apps.googleusercontent.com";
+            fs.appendFileSync(process.env.GITHUB_ENV, "CLIENT_ID=" + clientId + "\n");
+            const envLines = [
+              "VITE_FIREBASE_API_KEY=" + (process.env.VITE_FIREBASE_API_KEY || "").trim(),
+              "VITE_FIREBASE_AUTH_DOMAIN=" + (process.env.VITE_FIREBASE_AUTH_DOMAIN || "").trim(),
+              "VITE_FIREBASE_PROJECT_ID=" + (process.env.VITE_FIREBASE_PROJECT_ID || "").trim(),
+              "VITE_FIREBASE_STORAGE_BUCKET=" + (process.env.VITE_FIREBASE_STORAGE_BUCKET || "").trim(),
+              "VITE_FIREBASE_MESSAGING_SENDER_ID=" + (process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "").trim(),
+              "VITE_FIREBASE_APP_ID=" + (process.env.VITE_FIREBASE_APP_ID || "").trim(),
+              "VITE_GOOGLE_WEB_CLIENT_ID=" + clientId
+            ];
+            fs.writeFileSync(".env", envLines.join("\n") + "\n");
+            const capCfg = {
+              appId: "com.simplepos.aquarium",
+              appName: "Simple Aquarium POS",
+              webDir: "dist",
+              plugins: {
+                GoogleAuth: {
+                  scopes: ["profile", "email"],
+                  serverClientId: clientId,
+                  forceCodeForRefreshToken: true
+                }
+              }
+            };
+            fs.writeFileSync("capacitor.config.json", JSON.stringify(capCfg, null, 2));
+          '
+
+      - name: Install Dependencies & Build Web
+        run: |
+          npm install --no-audit --no-fund --legacy-peer-deps
+          npm run build
+
+      - name: Add Android, Custom Aquarium App Icon & Native Resources
+        run: |
+          npx cap add android
+          sed -i "s|</resources>|    <string name=\"server_client_id\">${{ env.CLIENT_ID }}</string>\n</resources>|" android/app/src/main/res/values/strings.xml
+          if [ -f "node_modules/@codetrix-studio/capacitor-google-auth/android/build.gradle" ]; then
+            sed -i 's/android {/android {\n    namespace "com.codetrixstudio.capacitor.GoogleAuth"/' node_modules/@codetrix-studio/capacitor-google-auth/android/build.gradle
+          fi
+          if [ -f "google-services.json" ]; then
+            cp google-services.json android/app/google-services.json
+          fi
+
+          python3 -c '
+          import os, zlib, struct, math
+
+          def write_png(path, size):
+              rows = []
+              cx, cy = size * 0.48, size * 0.50
+              for y in range(size):
+                  row = bytearray([0])
+                  for x in range(size):
+                      nx, ny = (x - cx) / size, (y - cy) / size
+                      # Ocean teal gradient background
+                      t = y / size
+                      r = int(14 * (1 - t) + 17 * t)
+                      g = int(116 * (1 - t) + 94 * t)
+                      b = int(144 * (1 - t) + 115 * t)
+                      # Turquoise water wave at bottom
+                      wave = 0.14 + 0.035 * math.sin((x / size) * 8.0)
+                      if ny > wave:
+                          r, g, b = 34, 211, 238
+                      # Golden-orange goldfish body (ellipse)
+                      fx, fy = (x - size * 0.44) / (size * 0.21), (y - size * 0.47) / (size * 0.13)
+                      # Fish tail fin (triangle on right)
+                      tx = (x - size * 0.62) / (size * 0.16)
+                      ty = abs(y - size * 0.47) / (size * 0.16)
+                      in_body = (fx * fx + fy * fy) <= 1.0
+                      in_tail = (0.0 <= tx <= 1.0) and (ty <= tx * 0.95)
+                      if in_body or in_tail:
+                          shade = max(0.0, min(1.0, 0.5 - fy * 0.5))
+                          r = int(245 + 10 * shade)
+                          g = int(125 + 65 * shade)
+                          b = int(11 + 25 * shade)
+                      # Fish eye
+                      ex, ey = (x - size * 0.31) / (size * 0.025), (y - size * 0.45) / (size * 0.025)
+                      if (ex * ex + ey * ey) <= 1.0:
+                          r, g, b = 15, 23, 42
+                      row.extend([r, g, b, 255])
+                  rows.append(bytes(row))
+              raw = b"".join(rows)
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+              ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, "wb") as f:
+                  f.write(png)
+
+          sizes = {"mipmap-mdpi": 48, "mipmap-hdpi": 72, "mipmap-xhdpi": 96, "mipmap-xxhdpi": 144, "mipmap-xxxhdpi": 192}
+          for folder, sz in sizes.items():
+              for name in ["ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png"]:
+                  write_png(f"android/app/src/main/res/{folder}/{name}", sz)
+          '
+
+          npx cap sync android
+
+      - name: Build & Sign Release APK
+        run: |
+          if [ ! -f "release-key.jks" ]; then
+            keytool -genkeypair -v \
+              -keystore release-key.jks \
+              -alias simplepos \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "SimplePOS@2026" \
+              -keypass "SimplePOS@2026" \
+              -dname "CN=Simple POS, OU=SaaS, O=Simple POS, L=Yangon, ST=Yangon, C=MM"
+          fi
+          cp release-key.jks android/app/release-key.jks
+
+          SHA1_FP=$(keytool -list -v -keystore release-key.jks -alias simplepos -storepass "SimplePOS@2026" | grep -i "SHA1:" | head -n 1 | awk '{print $2}')
+          echo "SHA1_FP=$SHA1_FP" >> $GITHUB_ENV
+
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ ! -f "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK="app/build/outputs/apk/release/app-release.apk"
+          fi
+
+          "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$UNSIGNED_APK" ../SimpleAquariumPOS-aligned.apk
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks app/release-key.jks \
+            --ks-pass "pass:SimplePOS@2026" \
+            --ks-key-alias "simplepos" \
+            --key-pass "pass:SimplePOS@2026" \
+            --out ../SimpleAquariumPOS-release.apk \
+            ../SimpleAquariumPOS-aligned.apk
+
+      - name: Publish Direct APK Link to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Simple Aquarium POS v1.0.${{ github.run_number }}
+          make_latest: true
+          body: |
+            ### 🔑 Firebase SHA-1 Fingerprint:
+            `${{ env.SHA1_FP }}`
+          files: SimpleAquariumPOS-release.apk
